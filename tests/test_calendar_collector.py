@@ -12,6 +12,7 @@ from personal_assistant_dashboard.collectors.calendar_collector import (
     CalendarCollectorError,
     collect_all_calendars,
     collect_events,
+    collect_events_window,
     format_calendar_list,
     list_available_calendars,
     _normalize_event,
@@ -48,6 +49,51 @@ def test_collect_events_normalizes_fields(state_dir: Path, gws_response: str) ->
     assert event["all_day"] is False
     assert event["organizer_email"] == "boss@example.com"
     assert len(event["attendees"]) == 2
+
+
+def test_collect_events_requests_full_page_size(
+    state_dir: Path, gws_response: str
+) -> None:
+    """gws --page-all caps pages, so the request must ask for API-max pages."""
+    with patch(
+        "personal_assistant_dashboard.collectors.calendar_collector.subprocess.run"
+    ) as mock_run:
+        mock_run.return_value = mock_subprocess_result(stdout=gws_response)
+        collect_events("primary", days_ahead=35, repo_path=state_dir)
+
+    cmd = mock_run.call_args.args[0]
+    params = json.loads(cmd[cmd.index("--params") + 1])
+    assert params["maxResults"] == 2500
+    assert params["timeMax"] > params["timeMin"]
+
+
+def test_collect_events_window_merges_without_refetching_history(
+    state_dir: Path, gws_response: str
+) -> None:
+    cal_dir = state_dir / "calendar"
+    cal_dir.mkdir(parents=True, exist_ok=True)
+    kept = {"id": "kept", "start": "2026-12-01T09:00:00-05:00", "summary": "kept"}
+    replaced = {"id": "replaced", "start": "2026-12-22T09:00:00-05:00"}
+    deleted = {"id": "deleted", "start": "2026-12-23T09:00:00-05:00"}
+    (cal_dir / "events.json").write_text(json.dumps([kept, replaced, deleted]))
+
+    with patch(
+        "personal_assistant_dashboard.collectors.calendar_collector.subprocess.run"
+    ) as mock_run:
+        mock_run.return_value = mock_subprocess_result(stdout=gws_response)
+        merged = collect_events_window(
+            "primary",
+            time_min="2026-12-22T00:00:00-05:00",
+            time_max="2026-12-29T00:00:00-05:00",
+            repo_path=state_dir,
+        )
+
+    ids = {e["id"] for e in merged}
+    assert "kept" in ids, "events outside the window must survive"
+    assert "replaced" not in ids, "stale copy inside the window must go"
+    assert "deleted" not in ids, "upstream deletion inside the window must go"
+    written = json.loads((cal_dir / "events.json").read_text())
+    assert {e["id"] for e in written} == ids
 
 
 def test_collect_events_handles_all_day(state_dir: Path, gws_response: str) -> None:

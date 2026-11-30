@@ -29,6 +29,39 @@ def test_declined_toggle_does_not_reveal_tasks():
     assert result == []
 
 
+_OWNED = {**_MEETING, "id": "owned", "organizer_self": True}
+_NOT_OWNED = {**_MEETING, "id": "not-owned", "organizer_self": False}
+
+
+def test_owned_only_keeps_organized_events():
+    assert [e["id"] for e in _filter_events_for_date([_OWNED, _NOT_OWNED], _DATE)] == [
+        "owned",
+        "not-owned",
+    ]
+    assert [
+        e["id"]
+        for e in _filter_events_for_date([_OWNED, _NOT_OWNED], _DATE, owned_only=True)
+    ] == ["owned"]
+
+
+def test_owned_only_hides_event_without_organizer_field():
+    assert _filter_events_for_date([_MEETING], _DATE, owned_only=True) == []
+
+
+def test_owned_only_shows_declined_owned_event():
+    declined_owned = {
+        **_OWNED,
+        "attendees": [
+            {"email": "me@example.com", "self": True, "response_status": "declined"}
+        ],
+    }
+    assert _filter_events_for_date([declined_owned], _DATE) == []
+    assert [
+        e["id"]
+        for e in _filter_events_for_date([declined_owned], _DATE, owned_only=True)
+    ] == ["owned"]
+
+
 _PTO_ALL_DAY = {
     "id": "pto",
     "start": "2026-08-17",
