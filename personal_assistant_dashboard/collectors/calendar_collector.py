@@ -96,6 +96,88 @@ def collect_all_calendars(
     return results
 
 
+def collect_events_window(
+    calendar_id: str = "primary",
+    *,
+    time_min: str,
+    time_max: str,
+    repo_path: Path = DEFAULT_STATE_PATH,
+) -> list[CalendarEvent]:
+    """Fetch one [time_min, time_max) window and merge it into stored events.
+
+    The cached file covers more than this window, so it is not replaced: events
+    already stored outside the window are kept, and events inside it are
+    dropped and re-added from the fresh response. That is what makes an
+    incremental pull safe — a deletion inside the window disappears, while the
+    rest of the cache survives.
+    """
+    raw_events = _fetch_events(calendar_id, time_min=time_min, time_max=time_max)
+    fetched = [_normalize_event(e) for e in raw_events]
+
+    output_file = _output_path(calendar_id, repo_path=repo_path)
+    existing: list[CalendarEvent] = []
+    if output_file.exists():
+        try:
+            with open(output_file) as f:
+                existing = json.load(f)
+        except (OSError, json.JSONDecodeError):
+            existing = []
+
+    window_start = time_min[:10]
+    window_end = time_max[:10]
+    fetched_ids = {e.get("id", "") for e in fetched}
+    kept = [
+        e
+        for e in existing
+        if e.get("id", "") not in fetched_ids
+        and not (window_start <= e.get("start", "")[:10] < window_end)
+    ]
+    merged = kept + fetched
+    merged.sort(key=lambda e: e.get("start", ""))
+    atomic_write_json(output_file, merged, indent=2, sort_keys=False)
+
+    logger.info(
+        "Collected %d events from %s window %s..%s -> %s (%d cached)",
+        len(fetched),
+        calendar_id,
+        window_start,
+        window_end,
+        output_file,
+        len(merged),
+    )
+    return merged
+
+
+def collect_all_calendars_window(
+    calendar_ids: list[str],
+    *,
+    time_min: str,
+    time_max: str,
+    repo_path: Path = DEFAULT_STATE_PATH,
+    strict: bool = False,
+) -> dict[str, list[CalendarEvent]]:
+    """Merge one window into every calendar's cached events.
+
+    ``strict`` re-raises the first failure instead of returning an empty list,
+    so a caller that advances a recorded range only does so on success.
+    """
+    results: dict[str, list[CalendarEvent]] = {}
+    for cal_id in calendar_ids:
+        try:
+            results[cal_id] = collect_events_window(
+                cal_id,
+                time_min=time_min,
+                time_max=time_max,
+                repo_path=repo_path,
+            )
+        except CalendarCollectorError as exc:
+            logger.error("Failed to collect %s: %s", cal_id, exc)
+            if strict:
+                raise
+            results[cal_id] = []
+    return results
+
+
 def list_available_calendars() -> list[dict[str, str]]:
     """List all calendars available to the authenticated user.
 
@@ -175,6 +257,9 @@ def _fetch_events(
             "timeMax": time_max,
             "singleEvents": True,
             "orderBy": "startTime",
+            # API max page size; gws --page-all defaults to 10 pages, so the
+            # small default page size would silently truncate a wide window.
+            "maxResults": 2500,
         }
     )
 

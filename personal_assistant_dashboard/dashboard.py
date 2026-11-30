@@ -159,6 +159,7 @@ class Dashboard:
         self._current_date: date = date.today()
         self._all_events: list[CalendarEvent] = []
         self._show_declined_var = tk.BooleanVar(value=False)
+        self._owned_only_var = tk.BooleanVar(value=False)
         self._canvas_event_map: dict[str, CalendarEvent] = {}
         self._all_conflicts: list[Any] = []
         self._all_changes: list[Any] = []
@@ -191,6 +192,11 @@ class Dashboard:
         self._notebook: ttk.Notebook | None = None
         self._cal_refresh_timer: str | None = None
         self._cal_refreshing = False
+        # _do_refresh and _do_extend_range both rewrite the events files and
+        # the recorded range; without serialization a refresh that started
+        # with the 14-day window can finish after an extend and clobber it.
+        self._cal_fetch_lock = threading.Lock()
+        self._extending_range = False
         # Post-edit refreshes run alongside the auto-refresh, so an older
         # fetch can finish last; each refresh takes a number at start and
         # _on_data_loaded drops results older than what's already drawn.
@@ -819,6 +825,29 @@ class Dashboard:
             padx=self._s(6),
         )
         self._declined_btn.pack(side=tk.LEFT, padx=(self._s(8), 0))
+
+        def _toggle_owned() -> None:
+            on = self._owned_only_var.get()
+            self._owned_btn.configure(fg=FG_ACCENT if on else FG_DIM)
+            self._render_current_day()
+
+        self._owned_btn = tk.Checkbutton(
+            nav,
+            text="Owned",
+            variable=self._owned_only_var,
+            command=_toggle_owned,
+            bg=BG_WINDOW,
+            fg=FG_DIM,
+            selectcolor=BG_WINDOW,
+            activebackground=BG_WINDOW,
+            activeforeground=FG_TEXT,
+            font=self._font_body,
+            relief=tk.FLAT,
+            cursor="hand2",
+            indicatoron=False,
+            padx=self._s(6),
+        )
+        self._owned_btn.pack(side=tk.LEFT, padx=(4, 0))
 
         # Scope status indicator (green/red dot)
         self._scope_indicator = tk.Label(
@@ -3614,12 +3643,19 @@ class Dashboard:
 
     def _extend_range_if_needed(self) -> None:
         """Auto-fetch more data if viewing beyond collected range."""
+        if self._extending_range:
+            return  # one fetch at a time; it re-checks when it finishes
         needs_fetch = False
-        if self._collected_until and self._current_date >= self._collected_until:
+        if self._collected_until is None:
+            # Range not known yet (first refresh still running). Fetch only
+            # when the user has moved off today, or the view stays empty.
+            needs_fetch = self._current_date != date.today()
+        elif self._current_date >= self._collected_until:
             needs_fetch = True
         if self._collected_start and self._current_date < self._collected_start:
             needs_fetch = True
         if needs_fetch:
+            self._extending_range = True
             self._status_var.set("Fetching events...")
             thread = threading.Thread(
                 target=self._do_extend_range,
@@ -3629,41 +3665,71 @@ class Dashboard:
             thread.start()
 
     def _do_extend_range(self) -> None:
-        """Background: re-collect with extended range."""
+        """Background: pull only the uncovered slice past a cache boundary."""
+        fetched = False
         try:
             from personal_assistant_dashboard.collectors.calendar_collector import (
-                collect_all_calendars,
+                collect_all_calendars_window,
             )
             from personal_assistant_dashboard.config_manager import load_config
 
             today = date.today()
-            days_ahead = max((self._current_date - today).days + 7, 14)
-            days_back = max((today - self._current_date).days + 1, 0)
-
             config = load_config(repo_path=self._state_path)
             calendar_ids = config.get("calendars", ["primary"])
-            collect_all_calendars(
-                calendar_ids,
-                days_ahead=days_ahead,
-                days_back=days_back,
-                repo_path=self._state_path,
-            )
-            self._collected_until = today + timedelta(days=days_ahead)
-            self._collected_start = today - timedelta(days=days_back)
+            # Serialized with _do_refresh: both merge into the same event
+            # files and move the recorded range.
+            with self._cal_fetch_lock:
+                until = self._collected_until or today
+                start = self._collected_start or today
+                if start <= self._current_date < until:
+                    return  # a queued fetch already covered this date
+                if self._current_date >= until:
+                    chunk_start = until
+                    chunk_end = max(
+                        until + timedelta(days=7),
+                        self._current_date + timedelta(days=1),
+                    )
+                else:
+                    chunk_start = min(start - timedelta(days=7), self._current_date)
+                    chunk_end = start
 
-            # Reload events
+                collect_all_calendars_window(
+                    calendar_ids,
+                    time_min=_local_midnight_iso(chunk_start),
+                    time_max=_local_midnight_iso(chunk_end),
+                    repo_path=self._state_path,
+                    strict=True,
+                )
+                if self._current_date >= until:
+                    self._collected_until = chunk_end
+                    self._collected_start = start
+                else:
+                    self._collected_start = chunk_start
+                    self._collected_until = until
+            fetched = True
+
+            # Reload events — every tracked calendar, not just primary
             import json
 
             all_events: list[CalendarEvent] = []
-            abs_path = self._state_path / "calendar" / "events.json"
-            if abs_path.exists():
-                with open(abs_path) as f:
-                    all_events = json.load(f)
+            for path in sorted((self._state_path / "calendar").glob("events*.json")):
+                try:
+                    all_events.extend(json.loads(path.read_text()))
+                except (json.JSONDecodeError, OSError):
+                    pass
 
             self._schedule(self._on_extended_data, all_events)
         except Exception as exc:
             logger.exception("Extend range failed")
             self._schedule(self._status_var.set, f"Error: {exc}")
+        finally:
+            self._schedule(self._end_extend_range, fetched)
+
+    def _end_extend_range(self, fetched: bool) -> None:
+        self._extending_range = False
+        if fetched:
+            # The user may have navigated further while this fetch ran.
+            self._extend_range_if_needed()
 
     def _on_extended_data(self, events: list[CalendarEvent]) -> None:
         self._all_events = events
@@ -3714,7 +3780,7 @@ class Dashboard:
         refresh_seq = next(self._refresh_seq)
         try:
             from personal_assistant_dashboard.collectors.calendar_collector import (
-                collect_all_calendars,
+                collect_all_calendars_window,
             )
             from personal_assistant_dashboard.analyzers.calendar_analyzer import (
                 analyze_all_calendars,
@@ -3745,23 +3811,24 @@ class Dashboard:
                 f"Collecting from {len(calendar_ids)} calendar(s)...",
             )
             today = date.today()
-            # Maintain the collected range — don't shrink it on refresh
-            days_back = 0
-            if self._collected_start and self._collected_start < today:
-                days_back = (today - self._collected_start).days
-            days_ahead = 14
-            if self._collected_until and self._collected_until > today:
-                days_ahead = max((self._collected_until - today).days, 14)
-
-            collect_all_calendars(
-                calendar_ids,
-                days_ahead=days_ahead,
-                days_back=days_back,
-                repo_path=self._state_path,
-            )
-
-            self._collected_start = today - timedelta(days=days_back)
-            self._collected_until = today + timedelta(days=days_ahead)
+            # A rolling window over the near term, merged into the cache, so a
+            # refresh keeps today's data current without re-pulling the whole
+            # cached range.
+            with self._cal_fetch_lock:
+                coverage_end = today + timedelta(days=14)
+                collect_all_calendars_window(
+                    calendar_ids,
+                    time_min=_local_midnight_iso(today),
+                    time_max=_local_midnight_iso(coverage_end),
+                    repo_path=self._state_path,
+                )
+                if self._collected_start is None:
+                    self._collected_start = today
+                if (
+                    self._collected_until is None
+                    or self._collected_until < coverage_end
+                ):
+                    self._collected_until = coverage_end
             self._schedule(self._status_var.set, "Analyzing...")
             analyses = analyze_all_calendars(repo_path=self._state_path)
 
@@ -3950,6 +4017,9 @@ class Dashboard:
             self._logged_missed_ids -= resolved_ids
 
         self._update_cal_countdown()
+        # First refresh only learns the range now; catch a navigation made
+        # while it was still running.
+        self._extend_range_if_needed()
 
     def _resolve_conflict_ids(self, day_events: list[CalendarEvent]) -> set[str]:
         """Resolve which event IDs should be marked as conflicts.
@@ -4069,8 +4139,12 @@ class Dashboard:
 
         date_str = self._current_date.strftime("%Y-%m-%d")
         show_declined = self._show_declined_var.get()
+        owned_only = self._owned_only_var.get()
         day_events = _filter_events_for_date(
-            self._all_events, date_str, show_declined=show_declined
+            self._all_events,
+            date_str,
+            show_declined=show_declined,
+            owned_only=owned_only,
         )
 
         now = datetime.now().astimezone()
@@ -4783,17 +4857,24 @@ def _tag_day_of_span(
     return tagged  # type: ignore[return-value]
 
 
+def _local_midnight_iso(day: date) -> str:
+    """Midnight at *day* in local time, as an ISO timestamp."""
+    return datetime(day.year, day.month, day.day).astimezone().isoformat()
+
+
 def _filter_events_for_date(
     all_events: list[CalendarEvent],
     date_str: str,
     *,
     show_declined: bool = False,
+    owned_only: bool = False,
 ) -> list[CalendarEvent]:
     """Filter events for a date, excluding declined, tasks, and work location.
 
     Task-backed events are always dropped — they are Google Tasks that Google
     renders as calendar events, never meetings, and there is no way to act on
-    them from here.
+    them from here. ``owned_only`` keeps events the user organizes, including
+    ones they declined — the point is seeing what is theirs.
     """
     day_events = []
     for raw_event in all_events:
@@ -4802,7 +4883,9 @@ def _filter_events_for_date(
             continue
         if is_task_event(event):
             continue
-        if not show_declined:
+        if owned_only and not event.get("organizer_self", False):
+            continue
+        if not show_declined and not owned_only:
             user_att = next(
                 (a for a in event.get("attendees", []) if a.get("self")),
                 None,
