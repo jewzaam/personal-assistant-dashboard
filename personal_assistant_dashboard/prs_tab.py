@@ -23,6 +23,10 @@ from personal_assistant_dashboard.config import (
     COLOR_DECLINED,
     COLOR_ERROR,
     COLOR_LINK,
+    COLOR_MENU_ACTIVE_BG,
+    COLOR_MENU_ACTIVE_FG,
+    COLOR_MENU_BG,
+    COLOR_MENU_FG,
     COLOR_NOTIFICATION_BELL,
     COLOR_PROGRESS,
     COLOR_SECTION_HEADER,
@@ -43,17 +47,27 @@ ScheduleFn = Callable[..., None]
 # Opens the PR in an editor. Its own wrapper, resolved from PATH.
 SCODE_BINARY = "scode"
 SCODE_LABEL = "scode"
+# scode requires --profile on every launch, reopening an existing sandbox
+# included: it decides which credentials leave the host.
+SCODE_PROFILES = ("work", "personal", "home")
+# scode's guard_private_repo aborts personal and home on a private repo.
+SCODE_PERSONAL_PROFILES = frozenset({"personal", "home"})
 # Only the word is clickable; the brackets are dim punctuation. The word's
 # color says which profile a click would use, matching the shell prompt:
-# PS1 BROWN (0;33) for work/private, LIGHT_PURPLE (1;35) for personal/public.
-SCODE_FG_PRIVATE = COLOR_WARNING
-SCODE_FG_PUBLIC = COLOR_SECTION_HEADER
-# --profile is required when scode would create a new sandbox. Public repos
-# get the personal profile, private repos the work one. When visibility is
-# unknown we pick work: putting private code in a personal-profile sandbox
-# is the failure that matters, an unnecessary work profile is not.
+# PS1 BROWN (0;33) for work, LIGHT_PURPLE (1;35) for personal, green for home.
+SCODE_FG_BY_PROFILE = {
+    "work": COLOR_WARNING,
+    "personal": COLOR_SECTION_HEADER,
+    "home": COLOR_SUCCESS,
+}
+# Visibility fallback when no sandbox exists yet: public repos get personal,
+# private repos the work one. When visibility is unknown we pick work:
+# putting private code in a personal-profile sandbox is the failure that
+# matters, an unnecessary work profile is not.
 SCODE_PROFILE_PUBLIC = "personal"
 SCODE_PROFILE_PRIVATE = "work"
+# Where scode keeps its sandboxes, each with a manifest.json.
+SCODE_SANDBOXES_DIR = Path.home() / "sandboxes"
 # GitHub search intermittently answers 200 with total_count 0 and
 # incomplete_results false for queries that do have results (seen
 # 2026-10-22, author:@me and review-requested:@me). An empty answer after a
@@ -79,6 +93,38 @@ def _repo_from_url(repository_url: str) -> str:
     if len(parts) >= 2:
         return f"{parts[-2]}/{parts[-1]}"
     return repository_url
+
+
+def _scode_sandbox_name(repo: str, pr_url: str) -> str:
+    """Sandbox name scode derives from a PR URL: <repo>-pr-<number>.
+
+    scode names it <repo_name>-<ref> with '/' flattened, and a PR URL's
+    ref is pr/<number> (scripts/scode).
+    """
+    name = repo.rsplit("/", 1)[-1]
+    number = pr_url.rstrip("/").rsplit("/", 1)[-1]
+    return f"{name}-pr-{number}"
+
+
+def _manifest_profile(
+    repo: str,
+    pr_url: str,
+    sandboxes_dir: Path | None = None,
+) -> str | None:
+    """Profile recorded in the sandbox scode already made for this PR.
+
+    sandbox.sh refuses to connect an existing sandbox under a profile other
+    than the one it was built with, and only --recreate changes it, so this
+    is the only profile a launch can succeed with.
+    """
+    root = sandboxes_dir if sandboxes_dir is not None else SCODE_SANDBOXES_DIR
+    manifest = root / _scode_sandbox_name(repo, pr_url) / "manifest.json"
+    try:
+        data = json.loads(manifest.read_text())
+    except (OSError, json.JSONDecodeError):
+        return None
+    profile = data.get("profile")
+    return profile if profile in SCODE_PROFILES else None
 
 
 class _Tally:
@@ -382,6 +428,7 @@ class PrsTab:
         self._queued_urls: set[str] = set()
         self._diffstat: dict[str, tuple[int, int]] = {}
         self._repo_private: dict[str, bool] = {}
+        self._scode_menu: tk.Menu | None = None
         self._col_count = 0
         self._col_comments = 0
         self._col_add = 0
@@ -1161,19 +1208,24 @@ class PrsTab:
         """Insert the [scode] action, left of the PR link.
 
         The brackets are dim and inert; only the word is a hit target. Its
-        color tracks repo visibility rather than the row's link color, so it
-        shows which profile a click would use.
+        color shows which profile a plain click would use: the sandbox's
+        recorded profile when it exists, else repo visibility. Right-click
+        offers the other profiles.
         """
         tag = f"scode_{id(pr)}"
         self._text.insert(tk.END, " [", "scode_bracket")
         self._text.insert(tk.END, SCODE_LABEL, tag)
         self._text.insert(tk.END, "]", "scode_bracket")
-        self._text.tag_configure(tag, foreground=self._scode_fg(repo))
+        self._text.tag_configure(tag, foreground=self._scode_fg(repo, url))
 
         def _run(_event: Any, u: str = url, r: str = repo) -> None:
-            self._run_scode(u, r)
+            self._run_scode(u, r, self._scode_profile(r, u))
+
+        def _menu(event: Any, u: str = url, r: str = repo) -> None:
+            self._show_scode_menu(event, u, r)
 
         self._text.tag_bind(tag, "<Button-1>", _run)
+        self._text.tag_bind(tag, "<Button-3>", _menu)
         self._text.tag_bind(
             tag,
             "<Enter>",
@@ -1185,29 +1237,83 @@ class PrsTab:
             lambda e: self._text.configure(cursor="arrow"),
         )
 
-    def _scode_fg(self, repo: str) -> str:
-        """Color for the scode word. Unknown reads as private, matching the
-        profile a click would actually pick."""
-        if self._repo_private.get(repo) is False:
-            return SCODE_FG_PUBLIC
-        return SCODE_FG_PRIVATE
+    def _scode_default_profile(self, repo: str, url: str) -> str | None:
+        """Profile a plain click uses: the sandbox's own, else visibility.
 
-    def _scode_profile(self, repo: str) -> str:
-        """Sandbox profile for a repo: personal when public, work when not."""
+        None means visibility is not known yet; the warning belongs to the
+        click handler, not every render.
+        """
+        recorded = _manifest_profile(repo, url)
+        if recorded:
+            return recorded
         private = self._repo_private.get(repo)
         if private is None:
+            return None
+        return SCODE_PROFILE_PRIVATE if private else SCODE_PROFILE_PUBLIC
+
+    def _scode_fg(self, repo: str, url: str) -> str:
+        """Color for the scode word: the profile a click would use."""
+        profile = self._scode_default_profile(repo, url)
+        return SCODE_FG_BY_PROFILE.get(profile or SCODE_PROFILE_PRIVATE, FG_DIM)
+
+    def _scode_profile(self, repo: str, url: str) -> str:
+        """Profile a click launches with, warning when visibility is unknown."""
+        profile = self._scode_default_profile(repo, url)
+        if profile is None:
             self._log(
                 f"[PRs] {repo} visibility unknown,"
                 f" using --profile {SCODE_PROFILE_PRIVATE}",
                 "warning",
             )
             return SCODE_PROFILE_PRIVATE
-        return SCODE_PROFILE_PRIVATE if private else SCODE_PROFILE_PUBLIC
+        return profile
 
-    def _run_scode(self, url: str, repo: str) -> None:
+    def _show_scode_menu(self, event: Any, url: str, repo: str) -> None:
+        """Right-click menu on the scode word: pick the profile for this run."""
+        if self._scode_menu is not None:
+            try:
+                self._scode_menu.unpost()
+                self._scode_menu.destroy()
+            except tk.TclError:
+                pass
+            self._scode_menu = None
+        current = self._scode_default_profile(repo, url)
+        private = self._repo_private.get(repo)
+        menu = tk.Menu(
+            self._text,
+            tearoff=0,
+            bg=COLOR_MENU_BG,
+            fg=COLOR_MENU_FG,
+            activebackground=COLOR_MENU_ACTIVE_BG,
+            activeforeground=COLOR_MENU_ACTIVE_FG,
+        )
+        for profile in SCODE_PROFILES:
+            # scode aborts personal/home on a private repo; do not offer a
+            # launch it will refuse.
+            if private is True and profile in SCODE_PERSONAL_PROFILES:
+                continue
+            label = f"✓ {profile}" if profile == current else f"   {profile}"
+
+            def _pick(chosen: str = profile) -> None:
+                self._run_scode(url, repo, chosen)
+
+            menu.add_command(label=label, command=_pick)
+        self._scode_menu = menu
+        try:
+            menu.tk_popup(event.x_root, event.y_root)
+        finally:
+            menu.grab_release()
+
+    def _run_scode(self, url: str, repo: str, profile: str) -> None:
         """Launch `scode --profile <p> <pr url>` and return — it opens an
         editor, so this never waits on it the way run_cmd() would."""
-        profile = self._scode_profile(repo)
+        recorded = _manifest_profile(repo, url)
+        if recorded and recorded != profile:
+            self._log(
+                f"[PRs] sandbox {_scode_sandbox_name(repo, url)} was built with"
+                f" {recorded}; scode refuses {profile} until it is recreated",
+                "warning",
+            )
         argv = [SCODE_BINARY, "--profile", profile, url]
         try:
             subprocess.Popen(
