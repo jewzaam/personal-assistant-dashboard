@@ -132,6 +132,12 @@ MIN_TRUNCATION_CHARS = 5
 # Scroll offset
 SCROLL_CONTEXT_HOURS = 1
 
+# Search mode: fixed window, flat result rows
+SEARCH_PAST_DAYS = 14
+SEARCH_FUTURE_DAYS = 60
+SEARCH_ROW_HEIGHT = HOUR_HEIGHT // 2  # matches a 30-minute calendar block
+SEARCH_COLUMN_GAP = 12
+
 
 class Dashboard:
     """Calendar dashboard — single-day view with date navigation."""
@@ -160,6 +166,14 @@ class Dashboard:
         self._all_events: list[CalendarEvent] = []
         self._show_declined_var = tk.BooleanVar(value=False)
         self._owned_only_var = tk.BooleanVar(value=False)
+        self._search_mode = False
+        self._search_query = ""
+        self._search_var = tk.StringVar()
+        self._search_status_var = tk.StringVar()
+        self._search_pre_declined = False
+        self._search_entry: tk.Entry | None = None
+        self._search_btn: tk.Button | None = None
+        self._search_render_sig: tuple[Any, ...] | None = None
         self._canvas_event_map: dict[str, CalendarEvent] = {}
         self._all_conflicts: list[Any] = []
         self._all_changes: list[Any] = []
@@ -736,7 +750,7 @@ class Dashboard:
         self._cal_refresh_btn = tk.Button(
             top_bar,
             text="↻",
-            command=self.refresh,
+            command=self._on_refresh_click,
             bg=COLOR_BUTTON,
             fg=FG_TEXT,
             font=self._font_body,
@@ -804,9 +818,8 @@ class Dashboard:
         ).pack(side=tk.LEFT, padx=(self._s(8), 0))
 
         def _toggle_declined() -> None:
-            on = self._show_declined_var.get()
-            self._declined_btn.configure(fg=COLOR_DECLINED if on else FG_DIM)
-            self._render_current_day()
+            self._sync_filter_buttons()
+            self._render_view()
 
         self._declined_btn = tk.Checkbutton(
             nav,
@@ -827,9 +840,8 @@ class Dashboard:
         self._declined_btn.pack(side=tk.LEFT, padx=(self._s(8), 0))
 
         def _toggle_owned() -> None:
-            on = self._owned_only_var.get()
-            self._owned_btn.configure(fg=FG_ACCENT if on else FG_DIM)
-            self._render_current_day()
+            self._sync_filter_buttons()
+            self._render_view()
 
         self._owned_btn = tk.Checkbutton(
             nav,
@@ -870,6 +882,70 @@ class Dashboard:
             font=self._font_body,
             anchor=tk.E,
         ).pack(side=tk.RIGHT, padx=(0, self._s(8)))
+
+        # Search row — filters all cached events into a flat result list
+        search_bar = tk.Frame(cal_tab, bg=BG_WINDOW)
+        search_bar.pack(fill=tk.X, pady=(0, self._s(PAD)))
+
+        tk.Label(
+            search_bar,
+            textvariable=self._search_status_var,
+            bg=BG_WINDOW,
+            fg=FG_DIM,
+            font=self._font_body,
+            anchor=tk.E,
+        ).pack(side=tk.RIGHT, padx=(0, self._s(8)))
+
+        self._search_entry = tk.Entry(
+            search_bar,
+            textvariable=self._search_var,
+            bg=BG_INPUT,
+            fg=FG_TEXT,
+            insertbackground=FG_TEXT,
+            relief=tk.FLAT,
+            bd=0,
+            highlightthickness=0,
+            font=self._font_body,
+        )
+        self._search_entry.pack(
+            side=tk.LEFT, fill=tk.X, expand=True, padx=(self._s(PAD), 4)
+        )
+        self._search_entry.bind("<Return>", lambda _e: self._enter_search())
+
+        self._search_btn = tk.Button(
+            search_bar,
+            text="Search",
+            command=self._enter_search,
+            bg=COLOR_BUTTON,
+            fg=FG_TEXT,
+            font=self._font_body,
+            relief=tk.FLAT,
+            bd=0,
+            highlightthickness=0,
+            height=1,
+            pady=0,
+            activebackground=COLOR_BUTTON_ACTIVE,
+            cursor="hand2",
+            padx=self._s(8),
+        )
+        self._search_btn.pack(side=tk.LEFT)
+
+        tk.Button(
+            search_bar,
+            text="Clear",
+            command=self._exit_search,
+            bg=COLOR_BUTTON,
+            fg=FG_TEXT,
+            font=self._font_body,
+            relief=tk.FLAT,
+            bd=0,
+            highlightthickness=0,
+            height=1,
+            pady=0,
+            activebackground=COLOR_BUTTON_ACTIVE,
+            cursor="hand2",
+            padx=self._s(8),
+        ).pack(side=tk.LEFT, padx=(4, 0))
 
         # Legend (right side, before status)
         # Calendar area — PanedWindow for canvas + detail panel
@@ -934,9 +1010,8 @@ class Dashboard:
         # Keyboard nav
         self._window.bind("<Left>", lambda e: self._prev_day())
         self._window.bind("<Right>", lambda e: self._next_day())
-
-        # Escape closes the detail panel
-        self._canvas.bind("<Escape>", lambda e: self._hide_detail_panel())
+        self._window.bind("<Control-f>", self._on_search_focus)
+        self._window.bind("<Escape>", self._on_calendar_escape)
 
         # Redraw on window resize
         self._resize_timer: str | None = None
@@ -968,7 +1043,7 @@ class Dashboard:
         else:
             self._dismissed_conflicts.add(event_id)
         self._save_dismissed_conflicts()
-        self._render_current_day()
+        self._render_view()
 
     # --- Tab notification bell ---
 
@@ -1256,7 +1331,7 @@ class Dashboard:
         self._style.configure("Dark.TNotebook.Tab", font=self._font_body)
         # Re-render calendar canvas (uses font in create_text calls)
         if self._canvas:
-            self._render_current_day()
+            self._render_view()
 
     # --- Persistent chat input ---
 
@@ -1533,7 +1608,7 @@ class Dashboard:
             bell_name = tab_text.split(":", 1)[0]
         self._clear_tab_bell(bell_name)
         if str(tab_id) == self._cal_tab_id:
-            self._render_current_day()
+            self._render_view()
         if tab_text == "Chat" and hasattr(self, "_chat_tab"):
             self._chat_tab.refresh()
 
@@ -2088,9 +2163,7 @@ class Dashboard:
         """Debounced redraw on canvas resize."""
         if self._resize_timer:
             self._root.after_cancel(self._resize_timer)
-        self._resize_timer = self._root.after(
-            DEBOUNCE_RESIZE_MS, self._render_current_day
-        )
+        self._resize_timer = self._root.after(DEBOUNCE_RESIZE_MS, self._render_view)
 
     def _on_scroll(self, event: Any) -> None:
         if not self._canvas:
@@ -3475,6 +3548,7 @@ class Dashboard:
     def _prev_day(self) -> None:
         self._dismiss_context_menu()
         self._hide_detail_panel()
+        self._reset_search_state()
         self._current_date -= timedelta(days=1)
         self._update_date_label()
         self._render_current_day()
@@ -3483,6 +3557,7 @@ class Dashboard:
     def _next_day(self) -> None:
         self._dismiss_context_menu()
         self._hide_detail_panel()
+        self._reset_search_state()
         self._current_date += timedelta(days=1)
         self._update_date_label()
         self._render_current_day()
@@ -3499,6 +3574,7 @@ class Dashboard:
     def _go_today(self) -> None:
         self._dismiss_context_menu()
         self._hide_detail_panel()
+        self._reset_search_state()
         self._current_date = date.today()
         self._update_date_label()
         self._render_current_day()
@@ -3590,6 +3666,7 @@ class Dashboard:
         def _pick(d: date) -> None:
             popup.destroy()
             self._dismiss_context_menu()
+            self._reset_search_state()
             self._current_date = d
             self._update_date_label()
             self._render_current_day()
@@ -3733,11 +3810,14 @@ class Dashboard:
 
     def _on_extended_data(self, events: list[CalendarEvent]) -> None:
         self._all_events = events
-        self._render_current_day()
+        self._render_view()
         timestamp = datetime.now().strftime("%H:%M:%S")
         self._status_var.set(f"Updated at {timestamp}")
 
     def _update_date_label(self) -> None:
+        if self._search_mode:
+            self._date_var.set(f"Search: {self._search_query}")
+            return
         today = date.today()
         if self._current_date == today:
             prefix = "Today — "
@@ -3749,7 +3829,11 @@ class Dashboard:
             prefix = ""
         self._date_var.set(f"{prefix}{self._current_date.strftime('%A, %B %d')}")
 
-    def refresh(self) -> None:
+    def _on_refresh_click(self) -> None:
+        """Toolbar ↻: refetch the search window while results are showing."""
+        self.refresh(wide=self._search_mode)
+
+    def refresh(self, *, wide: bool = False) -> None:
         if self._cal_refreshing:
             return  # previous collection still running
         self._cal_refreshing = True
@@ -3758,17 +3842,18 @@ class Dashboard:
         self._status_var.set("Collecting...")
         thread = threading.Thread(
             target=self._do_guarded_refresh,
+            args=(wide,),
             daemon=True,
             name="dashboard-refresh",
         )
         thread.start()
 
-    def _do_guarded_refresh(self) -> None:
+    def _do_guarded_refresh(self, wide: bool = False) -> None:
         # ponytail: post-edit refreshes call _do_refresh directly and bypass
         # this guard, as before — they already run on their own thread. Route
         # them through refresh() if the blue indicator matters there.
         try:
-            self._do_refresh()
+            self._do_refresh(wide=wide)
         finally:
             self._schedule(self._end_cal_refresh)
 
@@ -3776,7 +3861,7 @@ class Dashboard:
         self._cal_refreshing = False
         self._cal_refresh_btn.configure(fg=FG_TEXT)
 
-    def _do_refresh(self) -> None:
+    def _do_refresh(self, *, wide: bool = False) -> None:
         refresh_seq = next(self._refresh_seq)
         try:
             from personal_assistant_dashboard.collectors.calendar_collector import (
@@ -3813,17 +3898,25 @@ class Dashboard:
             today = date.today()
             # A rolling window over the near term, merged into the cache, so a
             # refresh keeps today's data current without re-pulling the whole
-            # cached range.
-            with self._cal_fetch_lock:
+            # cached range. A search refresh covers its full fixed window.
+            if wide:
+                window_start = today - timedelta(days=SEARCH_PAST_DAYS)
+                coverage_end = today + timedelta(days=SEARCH_FUTURE_DAYS)
+            else:
+                window_start = today
                 coverage_end = today + timedelta(days=14)
+            with self._cal_fetch_lock:
                 collect_all_calendars_window(
                     calendar_ids,
-                    time_min=_local_midnight_iso(today),
+                    time_min=_local_midnight_iso(window_start),
                     time_max=_local_midnight_iso(coverage_end),
                     repo_path=self._state_path,
                 )
-                if self._collected_start is None:
-                    self._collected_start = today
+                if (
+                    self._collected_start is None
+                    or window_start < self._collected_start
+                ):
+                    self._collected_start = window_start
                 if (
                     self._collected_until is None
                     or self._collected_until < coverage_end
@@ -3894,7 +3987,7 @@ class Dashboard:
         if self._all_events:
             return  # live data already arrived
         self._all_events = events
-        self._render_current_day(preserve_scroll=True)
+        self._render_view(preserve_scroll=True)
 
     def _on_data_loaded(
         self,
@@ -3924,7 +4017,7 @@ class Dashboard:
             )
             if not _is_solo_event(e)
         ]
-        self._render_current_day(preserve_scroll=True)
+        self._render_view(preserve_scroll=True)
         timestamp = datetime.now().strftime("%H:%M:%S")
         self._status_var.set(f"Updated at {timestamp}")
 
@@ -4018,8 +4111,10 @@ class Dashboard:
 
         self._update_cal_countdown()
         # First refresh only learns the range now; catch a navigation made
-        # while it was still running.
-        self._extend_range_if_needed()
+        # while it was still running. A search refresh covers its own window,
+        # so navigation fetch state does not apply.
+        if not self._search_mode:
+            self._extend_range_if_needed()
 
     def _resolve_conflict_ids(self, day_events: list[CalendarEvent]) -> set[str]:
         """Resolve which event IDs should be marked as conflicts.
@@ -4132,6 +4227,318 @@ class Dashboard:
                     font=self._font_body,
                     anchor=tk.NE,
                 )
+
+    def _sync_filter_buttons(self) -> None:
+        """Match the Declined/Owned toggle colors to their variables."""
+        self._declined_btn.configure(
+            fg=COLOR_DECLINED if self._show_declined_var.get() else FG_DIM
+        )
+        self._owned_btn.configure(
+            fg=FG_ACCENT if self._owned_only_var.get() else FG_DIM
+        )
+
+    def _search_range(self) -> tuple[date, date]:
+        """Fixed search window: two weeks back, two months forward."""
+        today = date.today()
+        return (
+            today - timedelta(days=SEARCH_PAST_DAYS),
+            today + timedelta(days=SEARCH_FUTURE_DAYS),
+        )
+
+    def _enter_search(self) -> None:
+        """Show results for the query in the search box."""
+        query = self._search_var.get().strip()
+        if not query:
+            self._status_var.set("Enter a search term")
+            return
+        self._dismiss_context_menu()
+        self._hide_detail_panel()
+        if not self._search_mode:
+            # Search defaults to showing declined events; the day view does
+            # not. Restore the day view's choice when search is cleared.
+            self._search_pre_declined = self._show_declined_var.get()
+            self._show_declined_var.set(True)
+            self._search_mode = True
+            if self._search_btn:
+                self._search_btn.configure(bg=FG_ACCENT, fg=COLOR_WHITE)
+        self._sync_filter_buttons()
+        self._search_query = query
+        self._update_date_label()
+        self._render_search_results()
+        self.refresh(wide=True)
+
+    def _exit_search(self) -> None:
+        """Clear the query and return to the day view."""
+        if not self._search_mode:
+            return
+        self._reset_search_state()
+        self._update_date_label()
+        self._render_current_day()
+
+    def _on_search_focus(self, _event: Any = None) -> str | None:
+        """Ctrl+F on the Calendar tab: focus and select the search box."""
+        if not self._notebook or str(self._notebook.select()) != self._cal_tab_id:
+            return None
+        if self._search_entry and self._search_entry.winfo_exists():
+            self._search_entry.focus_set()
+            self._search_entry.select_range(0, tk.END)
+        return "break"
+
+    def _on_calendar_escape(self, _event: Any = None) -> str | None:
+        """Esc on the Calendar tab: close details first, then clear search."""
+        if not self._notebook or str(self._notebook.select()) != self._cal_tab_id:
+            return None
+        if self._detail_visible:
+            self._hide_detail_panel()
+        elif self._search_mode:
+            self._exit_search()
+        return "break"
+
+    def _reset_search_state(self) -> None:
+        """Leave search mode without rendering. Used by navigation."""
+        if not self._search_mode:
+            return
+        self._search_mode = False
+        self._search_query = ""
+        self._search_var.set("")
+        self._search_status_var.set("")
+        self._search_render_sig = None
+        self._show_declined_var.set(self._search_pre_declined)
+        self._sync_filter_buttons()
+        if self._search_btn:
+            self._search_btn.configure(bg=COLOR_BUTTON, fg=FG_TEXT)
+
+    def _render_view(self, *, preserve_scroll: bool = False) -> None:
+        """Render whichever calendar experience is active."""
+        if self._search_mode:
+            self._render_search_results(preserve_scroll=preserve_scroll)
+        else:
+            self._render_current_day(preserve_scroll=preserve_scroll)
+
+    def _render_search_results(self, *, preserve_scroll: bool = False) -> None:
+        """Draw matching events as flat rows on the calendar canvas."""
+        if not self._canvas or not self._canvas.winfo_exists():
+            return
+
+        range_start, range_end = self._search_range()
+        results = _search_events(
+            self._all_events,
+            self._search_query,
+            range_start,
+            range_end,
+            show_declined=self._show_declined_var.get(),
+            owned_only=self._owned_only_var.get(),
+        )
+        count = len(results)
+        self._search_status_var.set(f"{count} result" + ("" if count == 1 else "s"))
+
+        self._canvas.update_idletasks()
+        width = max(self._canvas.winfo_width(), self._s(CANVAS_MIN_WIDTH))
+        row_height = self._s(SEARCH_ROW_HEIGHT)
+        now = datetime.now().astimezone()
+
+        signature = (
+            self._search_query,
+            self._show_declined_var.get(),
+            self._owned_only_var.get(),
+            width,
+            tuple(
+                (e.get("id", ""), e.get("start", ""), _user_response_status(e))
+                for e in results
+            ),
+        )
+        if preserve_scroll and signature == self._search_render_sig:
+            return
+        self._search_render_sig = signature
+
+        saved_yview = self._canvas.yview()[0] if preserve_scroll else None
+        self._canvas.delete("all")
+        self._canvas_event_map.clear()
+
+        missed_ids = {e.get("id", "") for e in self._missed_meetings}
+        x1 = self._s(4)
+        x2 = width - self._s(4)
+        day_x = x1 + self._s(6)
+        # Column widths follow the rendered text, not a fixed guess: the year
+        # widens the date column and the font scale changes every width.
+        day_width = max(
+            (
+                self._font_body.measure(_search_day_label(e.get("start", "")))
+                for e in results
+            ),
+            default=0,
+        )
+        time_width = max(
+            (self._font_body.measure(_search_time_label(e)) for e in results),
+            default=0,
+        )
+        time_x = day_x + day_width + self._s(SEARCH_COLUMN_GAP)
+        title_x = time_x + time_width + self._s(SEARCH_COLUMN_GAP)
+        # Same vertical centering for date, time, and title in every row.
+        text_y_offset = max((row_height - self._font_body.metrics("linespace")) // 2, 0)
+        y = self._s(4)
+
+        for event in results:
+            event_id = event.get("id", "")
+            tag = f"evt_{event_id}"
+            self._canvas_event_map[tag] = event
+
+            response = _user_response_status(event)
+            phase = _event_phase(event, now)
+            category_color = GCAL_COLORS.get(event.get("color_id", ""), COLOR_NORMAL)
+            border_color = COLOR_BORDER_TENTATIVE
+            declined_color = COLOR_DECLINED
+            text_color = COLOR_EVENT_TEXT
+            if phase == "past":
+                category_color = _blend(category_color, BG_OUTPUT, 0.4)
+                border_color = _blend(border_color, BG_OUTPUT, 0.4)
+                declined_color = _blend(declined_color, BG_OUTPUT, 0.4)
+                text_color = FG_DIM
+
+            row_bottom = y + row_height - self._s(2)
+            if response == "declined":
+                self._canvas.create_rectangle(
+                    x1,
+                    y,
+                    x2,
+                    row_bottom,
+                    fill=COLOR_DISABLED_BG,
+                    outline=declined_color,
+                    width=1,
+                    dash=(4, 4),
+                    tags=tag,
+                )
+                text_color = FG_DIM
+            elif response == "accepted":
+                self._canvas.create_rectangle(
+                    x1,
+                    y,
+                    x2,
+                    row_bottom,
+                    fill=category_color,
+                    outline=border_color,
+                    width=2,
+                    tags=tag,
+                )
+            elif response == "tentative":
+                self._canvas.create_rectangle(
+                    x1,
+                    y,
+                    x2,
+                    row_bottom,
+                    fill=category_color,
+                    outline=border_color,
+                    width=1,
+                    dash=(4, 4),
+                    tags=tag,
+                )
+            else:
+                self._canvas.create_rectangle(
+                    x1,
+                    y,
+                    x2,
+                    row_bottom,
+                    fill=category_color,
+                    outline="",
+                    width=0,
+                    tags=tag,
+                )
+
+            text_y = y + text_y_offset
+            self._canvas.create_text(
+                day_x,
+                text_y,
+                text=_search_day_label(event.get("start", "")),
+                fill=COLOR_EVENT_TEXT,
+                font=self._font_body,
+                anchor=tk.NW,
+                tags=tag,
+            )
+            self._canvas.create_text(
+                time_x,
+                text_y,
+                text=_search_time_label(event),
+                fill=COLOR_EVENT_TEXT,
+                font=self._font_body,
+                anchor=tk.NW,
+                tags=tag,
+            )
+
+            marker_x = title_x
+            if event_id in missed_ids:
+                self._canvas.create_text(
+                    marker_x,
+                    text_y,
+                    text="⚠",
+                    fill=COLOR_ALERT,
+                    font=self._font_body,
+                    anchor=tk.NW,
+                    tags=tag,
+                )
+                marker_x += self._s(16)
+            elif response == "needsAction":
+                self._canvas.create_text(
+                    marker_x,
+                    text_y,
+                    text="⚠",
+                    fill=COLOR_WARNING,
+                    font=self._font_body,
+                    anchor=tk.NW,
+                    tags=tag,
+                )
+                marker_x += self._s(16)
+
+            non_self = [a for a in event.get("attendees", []) if not a.get("self")]
+            if len(non_self) == 1 and non_self[0].get("response_status") == "declined":
+                self._canvas.create_text(
+                    marker_x,
+                    text_y,
+                    text="✖",
+                    fill=COLOR_ALERT,
+                    font=self._font_body,
+                    anchor=tk.NW,
+                    tags=tag,
+                )
+                marker_x += self._s(16)
+
+            opt = "[opt] " if _user_is_optional(event) else ""
+            label = f"{opt}{event.get('summary', '')}"
+            attendee_info = _attendee_count(event)
+            if attendee_info:
+                label += f" {attendee_info}"
+            max_width = x2 - marker_x - self._s(TEXT_PADDING_PIXELS)
+            if self._font_body.measure(label) > max_width:
+                while label and self._font_body.measure(label + "…") > max_width:
+                    label = label[:-1]
+                label += "…"
+
+            self._canvas.create_text(
+                marker_x,
+                text_y,
+                text=label,
+                fill=text_color,
+                font=self._font_body,
+                anchor=tk.NW,
+                tags=tag,
+            )
+            y += row_height
+
+        if not results:
+            self._canvas.create_text(
+                width / 2,
+                self._s(30),
+                text="No matching events",
+                fill=FG_DIM,
+                font=self._font_heading,
+                anchor=tk.CENTER,
+            )
+
+        total_height = max(y + self._s(4), self._s(CANVAS_MIN_HEIGHT))
+        self._canvas.configure(scrollregion=(0, 0, width, total_height))
+        if saved_yview is not None:
+            self._canvas.yview_moveto(saved_yview)
+        else:
+            self._canvas.yview_moveto(0)
 
     def _render_current_day(self, *, preserve_scroll: bool = False) -> None:
         if not self._canvas or not self._canvas.winfo_exists():
@@ -4489,7 +4896,7 @@ def _render_html_description(
     text_widget.insert(tk.END, "\n")
 
 
-def _attendee_count(event: dict[str, Any]) -> str:
+def _attendee_count(event: CalendarEvent) -> str:
     """Format attendee count as (accepted/total) or (?) if unknown."""
     attendees = event.get("attendees", [])
     if not attendees:
@@ -4860,6 +5267,66 @@ def _tag_day_of_span(
 def _local_midnight_iso(day: date) -> str:
     """Midnight at *day* in local time, as an ISO timestamp."""
     return datetime(day.year, day.month, day.day).astimezone().isoformat()
+
+
+def _search_events(
+    all_events: list[CalendarEvent],
+    query: str,
+    start_day: date,
+    end_day: date,
+    *,
+    show_declined: bool = False,
+    owned_only: bool = False,
+) -> list[CalendarEvent]:
+    """Case-insensitive title search over an inclusive date range.
+
+    Same exclusions and response filters as the day view: tasks and working
+    location never appear, ``owned_only`` keeps events the user organizes
+    (declined included), and declined events are hidden unless asked for.
+    """
+    needle = query.casefold().strip()
+    if not needle:
+        return []
+    first = start_day.isoformat()
+    last = end_day.isoformat()
+    matches: list[CalendarEvent] = []
+    for event in all_events:
+        if is_task_event(event):
+            continue
+        if event.get("event_type") == "workingLocation":
+            continue
+        if not first <= event.get("start", "")[:10] <= last:
+            continue
+        if needle not in event.get("summary", "").casefold():
+            continue
+        if owned_only and not event.get("organizer_self", False):
+            continue
+        if not show_declined and not owned_only:
+            user_att = next(
+                (a for a in event.get("attendees", []) if a.get("self")),
+                None,
+            )
+            if user_att and user_att.get("response_status") == "declined":
+                continue
+        matches.append(event)
+    matches.sort(key=lambda e: e.get("start", ""))
+    return matches
+
+
+def _search_day_label(start: str) -> str:
+    """Weekday/date/year label for a search row."""
+    try:
+        day = datetime.strptime(start[:10], "%Y-%m-%d")
+    except ValueError:
+        return start[:10]
+    return day.strftime("%a, %b %d, %Y")
+
+
+def _search_time_label(event: CalendarEvent) -> str:
+    """Start time for a search row, or "All day"."""
+    if event.get("all_day"):
+        return "All day"
+    return format_event_time(event.get("start", ""))
 
 
 def _filter_events_for_date(
