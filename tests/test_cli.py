@@ -118,3 +118,25 @@ def test_cli_analyze_no_data(state_dir: Path) -> None:
     output, code = _run_cli("analyze", "calendar", "--state-path", str(state_dir))
     assert code == 0
     assert "No calendar data" in output
+
+
+def test_resolve_log_file_expands_tilde(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("HOME", str(tmp_path))
+    from personal_assistant_dashboard.__main__ import _resolve_log_file
+
+    assert _resolve_log_file("~/pa-dashboard.log") == str(tmp_path / "pa-dashboard.log")
+
+
+def test_resolve_log_file_relative_uses_work_dir() -> None:
+    from personal_assistant_dashboard.__main__ import _resolve_log_file
+    from personal_assistant_dashboard.config import WORK_DIR
+
+    assert _resolve_log_file("logs/pa.log") == str(WORK_DIR / "logs" / "pa.log")
+
+
+def test_resolve_log_file_none() -> None:
+    from personal_assistant_dashboard.__main__ import _resolve_log_file
+
+    assert _resolve_log_file(None) is None
