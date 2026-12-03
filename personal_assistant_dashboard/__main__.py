@@ -31,6 +31,20 @@ def _add_repo_path_arg(parser: argparse.ArgumentParser) -> None:
     )
 
 
+def _resolve_log_file(log_file: str | None) -> str | None:
+    """Expand ``~`` and resolve relative log paths against WORK_DIR."""
+    if not log_file:
+        return None
+    log_file = os.path.expanduser(log_file)
+    if not os.path.isabs(log_file):
+        # Resolve relative log paths against WORK_DIR so the log lands in
+        # the workspace even when launched without a WorkingDirectory.
+        from personal_assistant_dashboard.config import WORK_DIR
+
+        log_file = str(WORK_DIR / log_file)
+    return log_file
+
+
 def _cmd_state_init(args: argparse.Namespace) -> None:
     path = state_repo.init_repo(path=args.state_path)
     print(f"State repo initialized at {path}")
@@ -334,13 +348,7 @@ def main() -> None:
 
     level = logging.DEBUG if args.debug else logging.INFO
     log_fmt = "%(asctime)s %(levelname)s %(name)s: %(message)s"
-    log_file = getattr(args, "log_file", None)
-    if log_file and not os.path.isabs(log_file):
-        # Resolve relative log paths against WORK_DIR so the log lands in
-        # the workspace even when launched without a WorkingDirectory.
-        from personal_assistant_dashboard.config import WORK_DIR
-
-        log_file = str(WORK_DIR / log_file)
+    log_file = _resolve_log_file(getattr(args, "log_file", None))
     if log_file:
         os.makedirs(os.path.dirname(os.path.abspath(log_file)), exist_ok=True)
         handler = logging.handlers.RotatingFileHandler(
